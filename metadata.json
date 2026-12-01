@@ -1,0 +1,6 @@
+{
+  "name": "Crestline Express",
+  "description": "A 3D hilly terrain mountain bus simulator featuring alpine switchbacks, slope torque physics, scenic bus stops, and passenger boarding.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
