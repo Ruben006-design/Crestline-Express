@@ -12,6 +12,15 @@ export type DriveMode = 'D' | 'N' | 'R';
 
 export type TransmissionMode = 'auto' | 'manual';
 
+export type TrafficDensity = 'off' | 'light' | 'medium' | 'heavy';
+
+export type TrafficVehicleType = 'car' | 'suv' | 'bus' | 'truck';
+
+export type TrafficEncounterState =
+  | 'SAFE_PASSING'
+  | 'CONTROLLED_YIELDING'
+  | 'PASSING_BAY_REQUIRED';
+
 export interface BusStopDef {
   id: string;
   name: string;
