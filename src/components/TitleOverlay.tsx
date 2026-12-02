@@ -166,7 +166,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
 
       {/* Single Flat Control-Hint Line */}
       <div className="text-xs sm:text-sm text-slate-300/90 font-mono-num tracking-tight">
-        WASD / Arrows Drive · Space Brake · E Doors · C Camera · H Horn · L Lights · Esc Pause
+        WASD / Arrows Drive · Space Brake · B Retarder · G Gearbox · E Doors · C Camera · H Horn · Esc Pause
       </div>
     </div>
   );

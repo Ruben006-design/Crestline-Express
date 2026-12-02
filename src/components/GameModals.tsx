@@ -47,16 +47,20 @@ export const GameModals: React.FC<GameModalsProps> = ({
               <span>WASD / Arrow Keys</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-400">Air Brake</span>
-              <span>Space</span>
+              <span className="text-slate-400">Air Brake / Parking Brake</span>
+              <span>Space / P</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-400">Passenger Doors</span>
-              <span>E</span>
+              <span className="text-slate-400">Exhaust Retarder (0/1/2)</span>
+              <span>B</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-slate-400">Camera / Lights / Horn</span>
-              <span>C / L / H</span>
+              <span className="text-slate-400">Auto/Manual · Shift</span>
+              <span>G · Q / F</span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-400">Doors / Camera / Lights / Horn</span>
+              <span>E / C / L / H</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">Recover to Road</span>
@@ -136,7 +140,7 @@ export const GameModals: React.FC<GameModalsProps> = ({
               </div>
             </div>
             <div>
-              <div className="text-xs text-slate-400">Passengers</div>
+              <div className="text-xs text-slate-400">Passengers Delivered</div>
               <div className="text-xl font-bold text-slate-100 mt-0.5">
                 {summary.passengersDelivered}
               </div>
@@ -146,6 +150,11 @@ export const GameModals: React.FC<GameModalsProps> = ({
               <div className="text-lg font-semibold text-slate-200 mt-0.5">
                 {summary.completedStops} / {summary.totalStops}
               </div>
+              {summary.missedStops > 0 && (
+                <div className="text-[11px] text-rose-400 mt-0.5">
+                  {summary.missedStops} missed
+                </div>
+              )}
             </div>
             <div>
               <div className="text-xs text-slate-400">Ride Comfort</div>

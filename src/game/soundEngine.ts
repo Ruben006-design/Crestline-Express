@@ -10,6 +10,9 @@ export class BusSoundEngine {
   private engineFilter: BiquadFilterNode | null = null;
   private engineGain: GainNode | null = null;
 
+  private retarderOsc: OscillatorNode | null = null;
+  private retarderGain: GainNode | null = null;
+
   private gravelSource: AudioBufferSourceNode | null = null;
   private gravelGain: GainNode | null = null;
 
@@ -29,7 +32,9 @@ export class BusSoundEngine {
       return;
     }
 
-    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return;
 
     try {
@@ -61,11 +66,11 @@ export class BusSoundEngine {
 
       const osc1 = ctx.createOscillator();
       osc1.type = 'sawtooth';
-      osc1.frequency.value = 46;
+      osc1.frequency.value = 44;
 
       const osc2 = ctx.createOscillator();
       osc2.type = 'triangle';
-      osc2.frequency.value = 92;
+      osc2.frequency.value = 88;
 
       osc1.connect(filter);
       osc2.connect(filter);
@@ -79,6 +84,27 @@ export class BusSoundEngine {
       this.engineOsc2 = osc2;
       this.engineFilter = filter;
       this.engineGain = engGain;
+
+      // Exhaust brake / hydraulic retarder growl synth
+      const retFilter = ctx.createBiquadFilter();
+      retFilter.type = 'bandpass';
+      retFilter.frequency.value = 220;
+      retFilter.Q.value = 1.6;
+
+      const retGain = ctx.createGain();
+      retGain.gain.value = 0;
+
+      const retOsc = ctx.createOscillator();
+      retOsc.type = 'sawtooth';
+      retOsc.frequency.value = 95;
+
+      retOsc.connect(retFilter);
+      retFilter.connect(retGain);
+      retGain.connect(master);
+      retOsc.start();
+
+      this.retarderOsc = retOsc;
+      this.retarderGain = retGain;
 
       // Continuous off-road gravel rumble
       const gravelSrc = ctx.createBufferSource();
@@ -111,11 +137,11 @@ export class BusSoundEngine {
 
       const hOsc1 = ctx.createOscillator();
       hOsc1.type = 'sawtooth';
-      hOsc1.frequency.value = 262; // C4-ish brassy bus horn
+      hOsc1.frequency.value = 262;
 
       const hOsc2 = ctx.createOscillator();
       hOsc2.type = 'sawtooth';
-      hOsc2.frequency.value = 329.6; // E4 major third interval
+      hOsc2.frequency.value = 329.6;
 
       hOsc1.connect(hornFilter);
       hOsc2.connect(hornFilter);
@@ -146,30 +172,68 @@ export class BusSoundEngine {
     return this.muted;
   }
 
-  public updateEngine(rpmRatio: number, throttle: number, speedKmh: number, offRoad: boolean, active: boolean): void {
+  public updateEngine(
+    rpmRatio: number,
+    throttle: number,
+    speedKmh: number,
+    offRoad: boolean,
+    active: boolean,
+    retarderRatio = 0,
+  ): void {
     if (!this.ctx || !this.engineOsc1 || !this.engineOsc2 || !this.engineFilter || !this.engineGain) return;
     const now = this.ctx.currentTime;
 
     if (!active) {
       this.engineGain.gain.setTargetAtTime(0.03, now, 0.12);
       if (this.gravelGain) this.gravelGain.gain.setTargetAtTime(0, now, 0.08);
+      if (this.retarderGain) this.retarderGain.gain.setTargetAtTime(0, now, 0.08);
       return;
     }
 
-    const baseFreq = 38 + rpmRatio * 84;
-    this.engineOsc1.frequency.setTargetAtTime(baseFreq, now, 0.06);
-    this.engineOsc2.frequency.setTargetAtTime(baseFreq * 2.01, now, 0.06);
+    const baseFreq = 36 + rpmRatio * 94;
+    this.engineOsc1.frequency.setTargetAtTime(baseFreq, now, 0.055);
+    this.engineOsc2.frequency.setTargetAtTime(baseFreq * 2.01, now, 0.055);
 
-    const cutoff = 150 + rpmRatio * 340 + throttle * 220;
-    this.engineFilter.frequency.setTargetAtTime(cutoff, now, 0.08);
+    const cutoff = 145 + rpmRatio * 390 + throttle * 250;
+    this.engineFilter.frequency.setTargetAtTime(cutoff, now, 0.07);
 
-    const vol = 0.11 + throttle * 0.11 + rpmRatio * 0.05;
-    this.engineGain.gain.setTargetAtTime(vol, now, 0.08);
+    const vol = 0.11 + throttle * 0.11 + rpmRatio * 0.055;
+    this.engineGain.gain.setTargetAtTime(vol, now, 0.07);
+
+    if (this.retarderOsc && this.retarderGain) {
+      const retFreq = 72 + rpmRatio * 95 + speedKmh * 0.65;
+      this.retarderOsc.frequency.setTargetAtTime(retFreq, now, 0.06);
+      this.retarderGain.gain.setTargetAtTime(retarderRatio * 0.14, now, 0.06);
+    }
 
     if (this.gravelGain) {
       const rumble = offRoad ? Math.min(0.24, (Math.abs(speedKmh) / 40) * 0.24) : 0;
       this.gravelGain.gain.setTargetAtTime(rumble, now, 0.06);
     }
+  }
+
+  public playGearShift(): void {
+    if (!this.ctx || !this.masterGain || !this.noiseBuffer || this.muted) return;
+    const now = this.ctx.currentTime;
+    // Subtle pneumatic shift click/puff
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 1200;
+    filter.Q.value = 1.4;
+
+    const gain = this.ctx.createGain();
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.075, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(this.masterGain);
+    src.start(now);
+    src.stop(now + 0.12);
   }
 
   public setHorn(active: boolean): void {
@@ -222,7 +286,6 @@ export class BusSoundEngine {
       osc.stop(start + 0.3);
     });
 
-    // Pneumatic door hiss
     this.playAirBrakeHiss();
   }
 
@@ -252,7 +315,6 @@ export class BusSoundEngine {
     const now = this.ctx.currentTime;
     const clamped = Math.max(0.15, Math.min(1, intensity));
 
-    // Low metallic thud
     const osc = this.ctx.createOscillator();
     osc.type = 'triangle';
     osc.frequency.setValueAtTime(115, now);
@@ -267,7 +329,6 @@ export class BusSoundEngine {
     osc.start(now);
     osc.stop(now + 0.22);
 
-    // Scrape burst
     const src = this.ctx.createBufferSource();
     src.buffer = this.noiseBuffer;
     const filter = this.ctx.createBiquadFilter();
@@ -288,6 +349,7 @@ export class BusSoundEngine {
     try {
       this.engineOsc1?.stop();
       this.engineOsc2?.stop();
+      this.retarderOsc?.stop();
       this.gravelSource?.stop();
       this.hornOsc1?.stop();
       this.hornOsc2?.stop();

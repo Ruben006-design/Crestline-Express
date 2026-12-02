@@ -3,7 +3,13 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { createBusModel, type BusVisualRig } from './busModel';
 import { getRouteById } from './routes';
 import { BusSoundEngine } from './soundEngine';
-import { createMountainWorld, type MountainWorld, type RoadQueryResult } from './terrain';
+import {
+  createMountainWorld,
+  type MountainWorld,
+  type RoadQueryResult,
+  type RoadSurfaceType,
+} from './terrain';
+import { CoachPhysicsModel } from './vehiclePhysics';
 import type {
   CameraMode,
   GamePhase,
@@ -16,10 +22,11 @@ import type {
 
 // Pre-allocated math helpers at module scope (zero GC inside render loop)
 const _v1 = new THREE.Vector3();
-const _v2 = new THREE.Vector3();
-const _v3 = new THREE.Vector3();
+const _camForward = new THREE.Vector3();
+const _camUp = new THREE.Vector3();
 const _camTargetPos = new THREE.Vector3();
 const _camTargetLook = new THREE.Vector3();
+const _bodyWorldQuat = new THREE.Quaternion();
 const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _dummy = new THREE.Object3D();
 
@@ -39,6 +46,7 @@ export interface EngineCallbacks {
 }
 
 const BEST_SCORE_STORAGE_KEY = 'crestline_express_best_v1';
+const FIXED_PHYSICS_DT = 1 / 120;
 
 function readBestScores(): Record<string, number> {
   try {
@@ -78,6 +86,7 @@ export class BusGameEngine {
   private rimLight: THREE.DirectionalLight;
 
   private sound = new BusSoundEngine();
+  private physics = new CoachPhysicsModel();
   private bus: BusVisualRig;
   private world: MountainWorld | null = null;
   private currentRoute: RouteDefinition;
@@ -93,6 +102,7 @@ export class BusGameEngine {
   private contextLost = false;
   private lastTimestamp = 0;
   private clockElapsed = 0;
+  private physicsAccum = 0;
   private telemetryAccum = 0;
 
   // Game phase & shift metrics
@@ -101,7 +111,7 @@ export class BusGameEngine {
   private elapsedShiftSec = 0;
   private comfort = 100;
   private hull = 100;
-  private passengersOnboard = 4; // Initial depot riders
+  private passengersOnboard = 4; // Initial valley depot riders
   private passengersDelivered = 0;
   private headlightsOn = false;
   private doorsOpen = false;
@@ -112,22 +122,17 @@ export class BusGameEngine {
   private hazardWarning = '';
   private hazardWarningTimer = 0;
 
-  // Vehicle physics state
+  // Vehicle world pose
   private busPos = new THREE.Vector3();
   private busYaw = 0;
-  private busSpeed = 0; // m/s (positive forward)
-  private steerAngle = 0; // radians
-  private wheelSpin = 0;
   private terrainPitch = 0;
   private terrainRoll = 0;
-  private suspPitch = 0;
-  private suspPitchVel = 0;
-  private suspRoll = 0;
-  private suspRollVel = 0;
-  private engineRpm = 0.2;
-  private currentGear = 'N';
   private offRoad = false;
-  private wasBrakingHard = false;
+  private inEscapeRamp = false;
+  private currentSurfaceGrip = 1.0;
+  private currentRoadSurface: RoadSurfaceType = 'asphalt';
+  private activeSpeedAdvisoryKmh: number | null = null;
+  private dynamicRockfallAlert = '';
   private impactCooldown = 0;
   private hitstopTimer = 0;
   private cameraShake = 0;
@@ -147,6 +152,15 @@ export class BusGameEngine {
     roadY: 0,
     grade: 0,
     curvature: 0,
+    halfWidth: 4.7,
+    bankAngle: 0,
+    surface: 'asphalt',
+    structure: 'none',
+    cliffDropSide: 0,
+    cliffDropDepth: 0,
+    rockWallSide: 0,
+    rockWallHeight: 0,
+    escapeRamp: false,
     closestPoint: new THREE.Vector3(),
     tangent: new THREE.Vector3(0, 0, -1),
     right: new THREE.Vector3(1, 0, 0),
@@ -161,7 +175,7 @@ export class BusGameEngine {
     this.callbacks = callbacks;
     this.currentRoute = getRouteById(initialRouteId);
 
-    // 1. Software WebGL detection from GPU renderer string (Three.js skill directive)
+    // 1. Software WebGL detection from GPU renderer string
     this.isSoftwareGl = (() => {
       const probeCanvas = document.createElement('canvas');
       const gl = probeCanvas.getContext('webgl2');
@@ -173,7 +187,8 @@ export class BusGameEngine {
       return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
     })();
 
-    // 2. Renderer configuration
+    // 2. Renderer configuration (adaptive pixel ratio & shadow map sizing for mobile vs desktop)
+    const isMobileViewport = window.innerWidth < 768;
     const renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl,
       powerPreference: 'high-performance',
@@ -181,7 +196,9 @@ export class BusGameEngine {
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
-    renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(
+      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, isMobileViewport ? 1.5 : 2),
+    );
     renderer.shadowMap.enabled = !this.isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
@@ -201,16 +218,19 @@ export class BusGameEngine {
     pmrem.dispose();
 
     // 4. Camera
-    const aspect = (container.clientWidth || window.innerWidth) / Math.max(1, container.clientHeight || window.innerHeight);
+    const aspect =
+      (container.clientWidth || window.innerWidth) /
+      Math.max(1, container.clientHeight || window.innerHeight);
     this.camera = new THREE.PerspectiveCamera(56, aspect, 0.2, 1900);
 
     // 5. Warm/Cool Alpine 3-Point Lighting Rig
     this.hemiLight = new THREE.HemisphereLight(0x9ec5e8, 0x4b533b, 0.85);
     scene.add(this.hemiLight);
 
+    const shadowRes = isMobileViewport ? 1024 : 2048;
     this.sunLight = new THREE.DirectionalLight(0xffe4b8, 2.0);
     this.sunLight.castShadow = !this.isSoftwareGl;
-    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.mapSize.set(shadowRes, shadowRes);
     this.sunLight.shadow.camera.near = 5;
     this.sunLight.shadow.camera.far = 190;
     const d = 58;
@@ -296,7 +316,6 @@ export class BusGameEngine {
     this.world = createMountainWorld(this.currentRoute, maxAniso, this.isSoftwareGl);
     this.scene.add(this.world.group);
 
-    // Update sky/fog/sun lighting to match the alpine route atmosphere
     this.scene.background = new THREE.Color(this.currentRoute.fogHex);
     this.scene.fog = new THREE.FogExp2(this.currentRoute.fogHex, this.currentRoute.fogDensity);
     this.sunLight.color.setHex(this.currentRoute.sunColorHex);
@@ -334,6 +353,7 @@ export class BusGameEngine {
     this.phase = paused ? 'paused' : 'playing';
     if (paused) {
       this.heldKeys.clear();
+      this.touchState = { throttle: false, brake: false, left: false, right: false };
       this.sound.setHorn(false);
     }
     this.callbacks.onPhaseChange(this.phase);
@@ -343,6 +363,7 @@ export class BusGameEngine {
     const order: CameraMode[] = ['chase', 'cockpit', 'hood'];
     const idx = order.indexOf(this.cameraMode);
     this.cameraMode = order[(idx + 1) % order.length];
+    this.camera.up.set(0, 1, 0);
     this.emitTelemetry();
   }
 
@@ -357,7 +378,7 @@ export class BusGameEngine {
   public toggleDoors(): void {
     if (this.phase !== 'playing') return;
     this.sound.unlock();
-    if (Math.abs(this.busSpeed) > 1.2) {
+    if (Math.abs(this.physics.speedMs) > 1.2) {
       this.showWarning('Slow to a stop before opening doors', 2.0);
       return;
     }
@@ -367,6 +388,50 @@ export class BusGameEngine {
       this.activeBoardingStopIdx = -1;
       this.boardingTimer = 0;
     }
+    this.emitTelemetry();
+  }
+
+  public cycleRetarder(): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+    const level = this.physics.cycleRetarder();
+    const label = level === 0 ? 'Retarder Off' : `Exhaust Retarder Stage ${level}`;
+    this.showWarning(label, 1.6);
+    this.emitTelemetry();
+  }
+
+  public toggleTransmissionMode(): void {
+    if (this.phase !== 'playing') return;
+    const mode = this.physics.toggleTransmissionMode();
+    this.showWarning(
+      mode === 'manual' ? 'Manual Sequential Gearbox (Q Down / F Up)' : 'Automatic 6-Speed Gearbox',
+      2.2,
+    );
+    this.emitTelemetry();
+  }
+
+  public shiftGearUp(): void {
+    if (this.phase !== 'playing') return;
+    if (this.physics.shiftUp()) {
+      this.sound.playGearShift();
+      this.emitTelemetry();
+    }
+  }
+
+  public shiftGearDown(): void {
+    if (this.phase !== 'playing') return;
+    if (this.physics.shiftDown()) {
+      this.sound.playGearShift();
+      this.emitTelemetry();
+    }
+  }
+
+  public toggleParkingBrake(): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+    const latched = this.physics.toggleParkingBrake();
+    this.sound.playAirBrakeHiss();
+    this.showWarning(latched ? 'Parking Brake Engaged' : 'Parking Brake Released', 1.6);
     this.emitTelemetry();
   }
 
@@ -388,10 +453,10 @@ export class BusGameEngine {
     const q = this.world.queryRoad(this.busPos.x, this.busPos.z, this.roadQuery);
     this.busPos.set(q.closestPoint.x, q.roadY, q.closestPoint.z);
     this.busYaw = Math.atan2(-q.tangent.x, -q.tangent.z);
-    this.busSpeed = 0;
-    this.steerAngle = 0;
-    this.suspPitch = 0;
-    this.suspRoll = 0;
+    this.physics.speedMs = 0;
+    this.physics.steerAngleRad = 0;
+    this.physics.suspPitch = 0;
+    this.physics.suspRoll = 0;
     this.comfort = Math.max(0, this.comfort - 5);
     this.showWarning('Coach recovered to road center (-5% comfort)', 2.4);
     this.updateBusTransform(0.016);
@@ -407,39 +472,39 @@ export class BusGameEngine {
     if (!this.world) return;
     const startSample = this.world.samples[3];
     this.busPos.copy(startSample.pos);
-    // Offset slightly into right travel lane
     this.busPos.x += startSample.right.x * 1.9;
     this.busPos.z += startSample.right.z * 1.9;
     this.busPos.y = this.world.terrainHeightAt(this.busPos.x, this.busPos.z);
 
-    // Bus model faces -Z in local space; align -Z with road tangent
     this.busYaw = Math.atan2(-startSample.tangent.x, -startSample.tangent.z);
-    this.busSpeed = 0;
-    this.steerAngle = 0;
-    this.wheelSpin = 0;
-    this.suspPitch = 0;
-    this.suspPitchVel = 0;
-    this.suspRoll = 0;
-    this.suspRollVel = 0;
-    this.engineRpm = 0.2;
-    this.currentGear = '1';
+    this.passengersOnboard = 4;
+    this.passengersDelivered = 0;
+    this.physics.reset(this.passengersOnboard);
+    this.physicsAccum = 0;
+
     this.elapsedShiftSec = 0;
     this.comfort = 100;
     this.hull = 100;
-    this.passengersOnboard = 4;
-    this.passengersDelivered = 0;
     this.doorsOpen = false;
     this.doorAnim = 0;
     this.activeBoardingStopIdx = -1;
     this.boardingTimer = 0;
     this.hazardWarning = '';
     this.hazardWarningTimer = 0;
+    this.dynamicRockfallAlert = '';
+    this.inEscapeRamp = false;
+    this.currentSurfaceGrip = 1.0;
+    this.currentRoadSurface = 'asphalt';
+    this.activeSpeedAdvisoryKmh = null;
     this.hitstopTimer = 0;
     this.cameraShake = 0;
+    this.camera.up.set(0, 1, 0);
 
-    // Reset all stops & passengers
+    this.world.resetDynamicHazards();
+
     for (const st of this.world.stops) {
       st.completed = false;
+      st.status = 'upcoming';
       for (const pm of st.passengerMeshes) {
         pm.visible = true;
       }
@@ -447,7 +512,6 @@ export class BusGameEngine {
 
     this.updateBusTransform(0.016);
 
-    // Snap camera smoothly behind bus right on reset
     const sinY = Math.sin(this.busYaw);
     const cosY = Math.cos(this.busYaw);
     this.camPos.set(this.busPos.x + sinY * 14, this.busPos.y + 6.5, this.busPos.z + cosY * 14);
@@ -509,13 +573,19 @@ export class BusGameEngine {
         this.stepSimulation(dt);
       } else if (this.phase === 'title') {
         this.stepTitleCamera(dt);
-        this.sound.updateEngine(0.16, 0, 0, false, false);
+        this.sound.updateEngine(0.16, 0, 0, false, false, 0);
       } else {
-        this.sound.updateEngine(0.16, 0, 0, false, false);
+        this.sound.updateEngine(0.16, 0, 0, false, false, 0);
       }
 
       if (this.world) {
-        this.world.update(this.clockElapsed, this.busPos);
+        const alert = this.world.update(
+          this.clockElapsed,
+          dt,
+          this.busPos,
+          this.roadQuery.distAlongRoad,
+        );
+        this.dynamicRockfallAlert = alert ?? '';
       }
 
       this.updateSunFollow();
@@ -539,8 +609,8 @@ export class BusGameEngine {
     const cz = this.busPos.z + Math.cos(this.titleOrbitAngle) * radius;
     const cy = this.busPos.y + 4.3 + Math.sin(this.titleOrbitAngle * 0.7) * 0.85;
 
+    this.camera.up.set(0, 1, 0);
     this.camera.position.set(cx, cy, cz);
-    // Offset look target slightly left so the bus frames cleanly on the right-center opposite the title lockup
     this.camera.lookAt(this.busPos.x - 1.2, this.busPos.y + 1.85, this.busPos.z - 1.5);
     if (this.camera.fov !== 48) {
       this.camera.fov = 48;
@@ -558,22 +628,25 @@ export class BusGameEngine {
       if (this.hazardWarningTimer <= 0) this.hazardWarning = '';
     }
 
-    // Time limit check
     if (this.elapsedShiftSec >= this.currentRoute.timeLimitSec) {
       this.finishRoute(false, 'Shift schedule expired before reaching the summit.');
       return;
     }
 
     // Gather continuous inputs
-    let throttleInput = (this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp') || this.touchState.throttle) ? 1 : 0;
-    const reverseBrakeInput = (this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown') || this.touchState.brake) ? 1 : 0;
-    const handbrake = this.heldKeys.has('Space');
+    let throttleInput =
+      this.heldKeys.has('KeyW') || this.heldKeys.has('ArrowUp') || this.touchState.throttle ? 1 : 0;
+    const brakeInput =
+      this.heldKeys.has('KeyS') || this.heldKeys.has('ArrowDown') || this.touchState.brake ? 1 : 0;
+    const handbrakeHeld = this.heldKeys.has('Space');
     const steerLeft = this.heldKeys.has('KeyA') || this.heldKeys.has('ArrowLeft') || this.touchState.left;
     const steerRight = this.heldKeys.has('KeyD') || this.heldKeys.has('ArrowRight') || this.touchState.right;
+    const steerInput = (steerLeft ? 1 : 0) - (steerRight ? 1 : 0);
+
     const hornActive = this.heldKeys.has('KeyH');
     this.sound.setHorn(hornActive);
 
-    // Door interlock: auto-close if boarding is finished & driver hits throttle; block drive while boarding
+    // Door interlock: auto-close if boarding finished & driver applies throttle
     if (this.doorsOpen) {
       if (this.activeBoardingStopIdx >= 0) {
         throttleInput = 0;
@@ -583,105 +656,68 @@ export class BusGameEngine {
       }
     }
 
-    // Steering response with speed-sensitive authority for smooth mountain switchbacks
-    const speedAbs = Math.abs(this.busSpeed);
-    const maxSteer = THREE.MathUtils.lerp(0.56, 0.28, Math.min(1, speedAbs / 20));
-    const steerTarget = (steerLeft ? 1 : 0) * maxSteer - (steerRight ? 1 : 0) * maxSteer;
-    const steerLambda = steerTarget === 0 ? 7.5 : 5.8;
-    this.steerAngle = THREE.MathUtils.damp(this.steerAngle, steerTarget, steerLambda, dt);
+    // Fixed-timestep vehicle physics integration (120 Hz) for deterministic springs, brakes & shifting
+    this.physicsAccum += dt;
+    let lastPhysOut = null;
+    let airBrakeHiss = false;
+    let gearShifted = false;
 
-    // Compute longitudinal slope gravity force along bus heading
-    // terrainPitch > 0 means nose pitched UP (climbing uphill)
-    const slopeGravity = -9.81 * Math.sin(this.terrainPitch) * 0.92;
+    while (this.physicsAccum >= FIXED_PHYSICS_DT) {
+      this.physicsAccum -= FIXED_PHYSICS_DT;
 
-    // Engine & Brake Forces (calibrated for weighty, satisfying mountain coach feel)
-    let driveAccel = 0;
-    let brakeDecel = 0;
+      const physOut = this.physics.step(FIXED_PHYSICS_DT, {
+        throttle: throttleInput,
+        brake: brakeInput,
+        handbrakeHeld,
+        steerInput,
+        terrainPitchRad: this.terrainPitch,
+        terrainRollRad: this.terrainRoll,
+        offRoad: this.offRoad || this.inEscapeRamp || this.currentRoadSurface === 'gravel',
+        surfaceGrip: this.currentSurfaceGrip,
+        doorsOpen: this.doorsOpen,
+        passengersOnboard: this.passengersOnboard,
+      });
+      lastPhysOut = physOut;
 
-    if (this.doorsOpen) {
-      brakeDecel = 14;
-    } else if (handbrake) {
-      brakeDecel = 13.5;
-    } else if (reverseBrakeInput > 0) {
-      if (this.busSpeed > 0.6) {
-        brakeDecel = 11.2;
-      } else {
-        // Reverse gear
-        driveAccel = -3.8;
+      // Deep gravel arrestor bed drag inside emergency escape ramps
+      if (this.inEscapeRamp && Math.abs(this.physics.speedMs) > 0.25) {
+        this.physics.speedMs *= Math.max(0, 1 - 1.95 * FIXED_PHYSICS_DT);
       }
-    } else if (throttleInput > 0) {
-      // Strong low-gear diesel hill torque tapering smoothly toward top speed (~68 km/h = 18.9 m/s)
-      const topSpeed = 19.2;
-      const speedFactor = Math.max(0, 1 - Math.max(0, this.busSpeed) / topSpeed);
-      const lowGearBoost = this.busSpeed < 7 ? 1.32 : 1.0;
-      driveAccel = (5.4 * lowGearBoost) * (0.28 + 0.72 * speedFactor);
-    }
 
-    // Rolling resistance, aerodynamic drag, and off-road gravel drag
-    const dragCoeff = this.offRoad ? 0.042 : 0.011;
-    const rollingDrag = this.offRoad ? 1.85 : 0.32;
-    const netDrag = -Math.sign(this.busSpeed) * (rollingDrag + dragCoeff * this.busSpeed * this.busSpeed);
+      // Subtle suspension vibration on uneven mountain pavement
+      if (this.currentRoadSurface === 'uneven' && Math.abs(this.physics.speedMs) > 4.5) {
+        this.physics.suspHeaveVel += Math.sin(this.clockElapsed * 18.5) * 0.14 * FIXED_PHYSICS_DT;
+      }
 
-    // Apply acceleration + slope gravity
-    const prevSpeed = this.busSpeed;
-    this.busSpeed += (driveAccel + slopeGravity + (speedAbs > 0.05 ? netDrag : 0)) * dt;
+      if (physOut.airBrakeHissTriggered) airBrakeHiss = true;
+      if (physOut.gearChanged) gearShifted = true;
 
-    // Apply service/handbrake decel without flipping velocity sign
-    if (brakeDecel > 0) {
-      if (Math.abs(this.busSpeed) <= brakeDecel * dt) {
-        if (Math.abs(prevSpeed) > 2.2) {
-          this.sound.playAirBrakeHiss();
-        }
-        this.busSpeed = 0;
-      } else {
-        this.busSpeed -= Math.sign(this.busSpeed) * brakeDecel * dt;
+      // Integrate bus yaw & position
+      this.busYaw += physOut.yawRateRadS * FIXED_PHYSICS_DT;
+      const fwdX = -Math.sin(this.busYaw);
+      const fwdZ = -Math.cos(this.busYaw);
+      this.busPos.x += fwdX * physOut.speedMs * FIXED_PHYSICS_DT;
+      this.busPos.z += fwdZ * physOut.speedMs * FIXED_PHYSICS_DT;
+
+      // Passenger comfort effects from harsh braking or aggressive cornering
+      if (physOut.brakingHard && physOut.longitudinalG < -0.58) {
+        this.comfort = Math.max(0, this.comfort - FIXED_PHYSICS_DT * 5.2);
+      }
+      if (physOut.lateralG > 0.44) {
+        this.comfort = Math.max(0, this.comfort - (physOut.lateralG - 0.44) * FIXED_PHYSICS_DT * 16);
       }
     }
 
-    // Gentle hill-hold anti-creep when nearly stopped on a hill with no throttle
-    if (throttleInput === 0 && reverseBrakeInput === 0 && Math.abs(this.busSpeed) < 0.25 && brakeDecel > 0) {
-      this.busSpeed = 0;
-    }
+    if (airBrakeHiss) this.sound.playAirBrakeHiss();
+    if (gearShifted) this.sound.playGearShift();
 
-    // Clamp max reverse & extreme downhill overspeed
-    this.busSpeed = THREE.MathUtils.clamp(this.busSpeed, -6.5, 25.5);
+    const speedAbs = Math.abs(this.physics.speedMs);
+    const speedKmh = speedAbs * 3.6;
 
-    // Harsh braking comfort check
-    const accelMeasured = (this.busSpeed - prevSpeed) / dt;
-    const brakingNow = brakeDecel > 0 && prevSpeed > 1.5;
-    if (brakingNow && accelMeasured < -9.2 && speedAbs > 9) {
-      this.comfort = Math.max(0, this.comfort - dt * 5.5);
-    }
-    if (brakingNow && !this.wasBrakingHard && speedAbs > 10) {
-      this.wasBrakingHard = true;
-    } else if (!brakingNow) {
-      this.wasBrakingHard = false;
-    }
-
-    // Bicycle model yaw integration (wheelbase = 5.37m)
-    const wheelbase = 5.37;
-    if (Math.abs(this.busSpeed) > 0.04) {
-      const yawRate = (this.busSpeed / wheelbase) * Math.tan(this.steerAngle);
-      this.busYaw += yawRate * dt;
-
-      // Lateral G comfort check on fast hairpins
-      const lateralG = Math.abs(this.busSpeed * yawRate) / 9.81;
-      if (lateralG > 0.48) {
-        this.comfort = Math.max(0, this.comfort - (lateralG - 0.48) * dt * 16);
-      }
-    }
-
-    // Move bus along forward (-Z local)
-    const fwdX = -Math.sin(this.busYaw);
-    const fwdZ = -Math.cos(this.busYaw);
-    this.busPos.x += fwdX * this.busSpeed * dt;
-    this.busPos.z += fwdZ * this.busSpeed * dt;
-    this.wheelSpin += (this.busSpeed * dt) / 0.54;
-
-    // Query road alignment, off-road status & guardrail collisions
+    // Query road alignment, variable width, surface grip, off-road status & roadside containment
     const q = this.world.queryRoad(this.busPos.x, this.busPos.z, this.roadQuery);
+    this.currentRoadSurface = q.surface;
 
-    // Check if near a right-side bus stop pull-off pocket (widens allowed lateral right margin)
     let nearStopPocket = false;
     for (let i = 0; i < this.world.stops.length; i++) {
       if (Math.abs(q.distAlongRoad - this.world.stops[i].distAlongRoad) < 22) {
@@ -690,19 +726,39 @@ export class BusGameEngine {
       }
     }
 
-    const maxLeftLateral = this.world.guardrailLateral - 1.35;
-    const maxRightLateral = nearStopPocket ? 7.6 : this.world.guardrailLateral - 1.35;
+    this.inEscapeRamp =
+      q.escapeRamp && q.signedLateral > q.halfWidth - 0.2 && q.signedLateral < q.halfWidth + 5.7;
+
+    if (this.inEscapeRamp) {
+      this.currentSurfaceGrip = 0.52;
+    } else if (q.surface === 'gravel') {
+      this.currentSurfaceGrip = 0.66;
+    } else if (q.surface === 'wet') {
+      this.currentSurfaceGrip = 0.74;
+    } else if (q.surface === 'uneven') {
+      this.currentSurfaceGrip = 0.88;
+    } else {
+      this.currentSurfaceGrip = 1.0;
+    }
+
+    const guardEdge = q.halfWidth + 0.52;
+    const maxLeftLateral = Math.max(2.3, guardEdge - 1.28);
+    const maxRightLateral = nearStopPocket
+      ? q.halfWidth + 2.95
+      : q.escapeRamp
+        ? q.halfWidth + 4.35
+        : Math.max(2.3, guardEdge - 1.28);
 
     this.offRoad =
-      q.signedLateral < -(this.world.roadHalfWidth - 0.55) ||
-      (!nearStopPocket && q.signedLateral > this.world.roadHalfWidth - 0.55) ||
-      (nearStopPocket && q.signedLateral > 7.1);
+      q.signedLateral < -(q.halfWidth - 0.45) ||
+      (!nearStopPocket && !q.escapeRamp && q.signedLateral > q.halfWidth - 0.45) ||
+      (nearStopPocket && q.signedLateral > q.halfWidth + 2.55);
 
-    if (this.offRoad && speedAbs > 4) {
+    if (this.offRoad && !this.inEscapeRamp && speedAbs > 4) {
       this.comfort = Math.max(0, this.comfort - dt * 2.4);
     }
 
-    // Solid guardrail collision & deflection
+    // Solid roadside guardrail / rock-wall / tunnel-wall containment
     let hitWall = false;
     let clampedLateral = q.signedLateral;
     if (q.signedLateral < -maxLeftLateral) {
@@ -717,9 +773,8 @@ export class BusGameEngine {
       this.busPos.x = q.closestPoint.x + q.right.x * clampedLateral;
       this.busPos.z = q.closestPoint.z + q.right.z * clampedLateral;
 
-      const impactSpeed = Math.abs(this.busSpeed);
-      this.busSpeed *= 0.62;
-      // Gently align bus yaw slightly back toward road tangent
+      const impactSpeed = Math.abs(this.physics.speedMs);
+      this.physics.speedMs *= 0.62;
       const roadYaw = Math.atan2(-q.tangent.x, -q.tangent.z);
       let diff = roadYaw - this.busYaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
@@ -733,65 +788,104 @@ export class BusGameEngine {
         this.comfort = Math.max(0, this.comfort - (5 + severity * 14));
         this.cameraShake = Math.min(0.65, 0.18 + severity * 0.45);
         if (severity > 0.45) {
-          this.hitstopTimer = 0.045; // crisp 45ms impact hitstop
+          this.hitstopTimer = 0.045;
         }
         this.sound.playImpact(severity);
-        this.showWarning('Guardrail scrape! Mind the cliff edge', 2.0);
+        this.showWarning(
+          q.structure === 'tunnel'
+            ? 'Tunnel wall scrape! Keep centered in bore'
+            : 'Guardrail scrape! Mind the road edge',
+          2.0,
+        );
 
         if (this.hull <= 0) {
-          this.finishRoute(false, 'Coach hull integrity dropped to zero after guardrail impacts.');
+          this.finishRoute(false, 'Coach hull integrity dropped to zero after roadside impacts.');
           return;
         }
       }
     }
 
-    // End-of-road boundary clamp at Valley Depot start & Summit end
-    if (q.sampleIndex <= 1 && this.busSpeed < 0) {
-      this.busSpeed = 0;
-    }
-    if (q.sampleIndex >= this.world.samples.length - 2 && this.busSpeed > 0) {
-      this.busSpeed = 0;
-    }
+    // Check dodgeable roadside rock debris & landed dynamic rockfall boulders
+    if (this.impactCooldown <= 0 && speedAbs > 1.8) {
+      const sinY = Math.sin(this.busYaw);
+      const cosY = Math.cos(this.busYaw);
+      const fwdX = -sinY;
+      const fwdZ = -cosY;
+      const checkPoints: [number, number][] = [
+        [this.busPos.x + fwdX * 2.5, this.busPos.z + fwdZ * 2.5],
+        [this.busPos.x, this.busPos.z],
+        [this.busPos.x - fwdX * 2.5, this.busPos.z - fwdZ * 2.5],
+      ];
 
-    // 6-speed automatic mountain transmission + RPM calculation
-    const speedKmh = Math.abs(this.busSpeed) * 3.6;
-    if (this.busSpeed < -0.2) {
-      this.currentGear = 'R';
-      this.engineRpm = THREE.MathUtils.clamp(0.22 + (speedKmh / 24) * 0.72, 0.2, 0.96);
-    } else if (speedKmh < 0.5 && throttleInput === 0) {
-      this.currentGear = 'N';
-      this.engineRpm = THREE.MathUtils.damp(this.engineRpm, 0.18, 6, dt);
-    } else {
-      const gearBounds = [0, 14, 26, 38, 50, 62, 85];
-      let g = 1;
-      for (let i = 1; i <= 6; i++) {
-        if (speedKmh >= gearBounds[i - 1]) g = i;
+      let hitObstacle = false;
+      for (let i = 0; i < this.world.debrisObstacles.length && !hitObstacle; i++) {
+        const obs = this.world.debrisObstacles[i];
+        if (!obs.active || Math.abs(obs.distAlongRoad - q.distAlongRoad) > 16) continue;
+        const hitR = obs.radius + 1.15;
+        for (const [cx, cz] of checkPoints) {
+          const dx = cx - obs.pos.x;
+          const dz = cz - obs.pos.z;
+          if (dx * dx + dz * dz < hitR * hitR) {
+            hitObstacle = true;
+            break;
+          }
+        }
       }
-      // Downshift 1 gear when climbing steep grades under load
-      if (q.grade > 0.08 && g > 1 && throttleInput > 0) {
-        g = Math.max(1, g - 1);
+
+      for (let z = 0; z < this.world.rockfallZones.length && !hitObstacle; z++) {
+        const rz = this.world.rockfallZones[z];
+        if (!rz.triggered || Math.abs(rz.triggerDist - q.distAlongRoad) > 22) continue;
+        for (let b = 0; b < rz.boulders.length && !hitObstacle; b++) {
+          const boulder = rz.boulders[b];
+          if (boulder.pos.y > q.roadY + 2.8) continue;
+          const hitR = boulder.radius + 1.1;
+          for (const [cx, cz] of checkPoints) {
+            const dx = cx - boulder.pos.x;
+            const dz = cz - boulder.pos.z;
+            if (dx * dx + dz * dz < hitR * hitR) {
+              hitObstacle = true;
+              break;
+            }
+          }
+        }
       }
-      this.currentGear = String(g);
-      const low = gearBounds[g - 1];
-      const high = gearBounds[g];
-      const gearProgress = THREE.MathUtils.clamp((speedKmh - low) / Math.max(8, high - low), 0, 1);
-      const targetRpm = 0.28 + gearProgress * 0.62 + (throttleInput > 0 ? 0.08 : 0);
-      this.engineRpm = THREE.MathUtils.damp(this.engineRpm, Math.min(0.98, targetRpm), 8, dt);
+
+      if (hitObstacle) {
+        this.impactCooldown = 0.65;
+        const severity = Math.min(1, speedAbs / 15);
+        this.physics.speedMs *= 0.68;
+        this.hull = Math.max(0, this.hull - (3.5 + severity * 10));
+        this.comfort = Math.max(0, this.comfort - (5 + severity * 11));
+        this.cameraShake = Math.min(0.55, 0.2 + severity * 0.35);
+        this.sound.playImpact(severity);
+        this.showWarning('Struck rock debris! Steer around boulders on road', 2.3);
+        if (this.hull <= 0) {
+          this.finishRoute(false, 'Coach hull integrity dropped to zero after rockfall impact.');
+          return;
+        }
+      }
     }
 
-    // Suspension pitch & roll spring physics
-    const targetSuspPitch = THREE.MathUtils.clamp(-accelMeasured * 0.0085, -0.055, 0.055);
-    const targetSuspRoll = THREE.MathUtils.clamp(this.steerAngle * this.busSpeed * 0.011, -0.085, 0.085);
-    this.suspPitchVel += ((targetSuspPitch - this.suspPitch) * 32 - this.suspPitchVel * 6.5) * dt;
-    this.suspPitch += this.suspPitchVel * dt;
-    this.suspRollVel += ((targetSuspRoll - this.suspRoll) * 28 - this.suspRollVel * 6.0) * dt;
-    this.suspRoll += this.suspRollVel * dt;
+    // End-of-road clamps
+    if (q.sampleIndex <= 1 && this.physics.speedMs < 0) {
+      this.physics.speedMs = 0;
+    }
+    if (q.sampleIndex >= this.world.samples.length - 2 && this.physics.speedMs > 0) {
+      this.physics.speedMs = 0;
+    }
 
-    // Update 3D bus transform grounded on 4-corner hilly terrain
+    // Update 3D bus grounded transform on 4-corner hilly terrain
     this.updateBusTransform(dt);
 
     // Update brake lights & bi-fold passenger door animation
-    this.bus.brakeLightMat.emissiveIntensity = (brakeDecel > 0 || this.doorsOpen) ? 2.6 : 0.45;
+    const brakingLit =
+      brakeInput > 0.05 ||
+      handbrakeHeld ||
+      this.physics.parkingBrakeLatched ||
+      this.doorsOpen ||
+      (lastPhysOut ? lastPhysOut.retarderActiveRatio > 0.15 : false);
+    this.bus.brakeLightMat.emissiveIntensity = brakingLit ? 2.6 : 0.45;
+
     this.doorAnim = THREE.MathUtils.damp(this.doorAnim, this.doorsOpen ? 1 : 0, 7.5, dt);
     this.bus.doorLeafFront.position.z = -3.52 - this.doorAnim * 0.42;
     this.bus.doorLeafFront.position.x = 1.28 + this.doorAnim * 0.12;
@@ -800,11 +894,18 @@ export class BusGameEngine {
     this.bus.doorStepLight.intensity = this.doorAnim * 3.8;
 
     // Update sound engine
-    this.sound.updateEngine(this.engineRpm, throttleInput, speedKmh, this.offRoad, true);
+    this.sound.updateEngine(
+      this.physics.getRpmRatio(),
+      throttleInput,
+      speedKmh,
+      this.offRoad,
+      true,
+      lastPhysOut ? lastPhysOut.retarderActiveRatio : 0,
+    );
 
-    // Spawn exhaust smoke on steep uphill throttle & dust when off-road
+    // Spawn exhaust smoke under heavy uphill diesel load & dust when off-road
     this.particleSpawnTimer += dt;
-    const climbingHard = throttleInput > 0 && (q.grade > 0.05 || speedAbs < 5);
+    const climbingHard = throttleInput > 0 && (q.grade > 0.05 || this.physics.engineLoad > 0.8);
     if ((climbingHard || (this.offRoad && speedAbs > 3)) && this.particleSpawnTimer > 0.09) {
       this.particleSpawnTimer = 0;
       this.bus.exhaustOrigin.getWorldPosition(_v1);
@@ -817,35 +918,76 @@ export class BusGameEngine {
       );
     }
 
-    // Bus Stop Boarding Logic
-    this.stepBusStops(dt);
+    // Bus Stop Progression & Accurate Passenger Accounting
+    this.stepBusStops(dt, q.distAlongRoad);
 
-    // Steep grade / hairpin helpful advisory
+    // Look ahead 12..82m for upcoming hairpin / sharp-curve speed advisory
+    let maxAheadCurv = Math.abs(q.curvature);
+    let minAheadGrade = q.grade;
+    const lookStart = Math.min(this.world.samples.length - 1, q.sampleIndex + 4);
+    const lookEnd = Math.min(this.world.samples.length - 1, q.sampleIndex + 32);
+    for (let i = lookStart; i <= lookEnd; i++) {
+      const s = this.world.samples[i];
+      const ac = Math.abs(s.curvature);
+      if (ac > maxAheadCurv) maxAheadCurv = ac;
+      if (s.grade < minAheadGrade) minAheadGrade = s.grade;
+    }
+
+    if (maxAheadCurv > 0.036) {
+      this.activeSpeedAdvisoryKmh = 25;
+    } else if (maxAheadCurv > 0.022 || minAheadGrade < -0.105) {
+      this.activeSpeedAdvisoryKmh = 35;
+    } else if (q.surface === 'gravel' || q.surface === 'wet') {
+      this.activeSpeedAdvisoryKmh = 50;
+    } else {
+      this.activeSpeedAdvisoryKmh = null;
+    }
+
+    // Contextual mountain driving advisories (rockfall, escape ramp, brake fade, hairpins, steep descent)
     if (this.hazardWarningTimer <= 0) {
-      if (q.grade < -0.09 && speedKmh > 48) {
-        this.hazardWarning = 'Steep descent — feather brakes for curve';
-      } else if (Math.abs(q.curvature) > 0.011 && speedKmh > 42) {
-        this.hazardWarning = 'Sharp mountain hairpin ahead';
+      if (this.dynamicRockfallAlert) {
+        this.hazardWarning = this.dynamicRockfallAlert;
+      } else if (this.inEscapeRamp) {
+        this.hazardWarning = 'Emergency gravel escape ramp — arresting runaway coach';
+      } else if (this.physics.brakeTempC > 340) {
+        this.hazardWarning = 'Brakes overheating — engage Exhaust Retarder (B) & downshift';
+      } else if (q.grade < -0.09 && speedKmh > 50) {
+        this.hazardWarning = 'Steep descent — use Retarder (B) to protect service brakes';
+      } else if (this.activeSpeedAdvisoryKmh === 25 && speedKmh > 38) {
+        this.hazardWarning = 'Tight hairpin bend ahead — slow to 25 km/h';
+      } else if (q.halfWidth <= 4.05 && speedKmh > 48) {
+        this.hazardWarning = 'Narrow cliff road — reduce speed & watch edge';
       } else {
         this.hazardWarning = '';
       }
     }
 
-    // Smooth camera update
+    // Smooth camera update (including full pitch/roll orientation for cockpit & hood cams)
     this.updateCamera(dt, speedKmh);
   }
 
-  private stepBusStops(dt: number): void {
+  private stepBusStops(dt: number, distAlongRoad: number): void {
     if (!this.world) return;
 
-    const speedKmh = Math.abs(this.busSpeed) * 3.6;
-    let inBayIdx = -1;
+    const speedKmh = Math.abs(this.physics.speedMs) * 3.6;
 
+    // 1. Detect missed intermediate stops so they cannot be silently skipped and HUD advances properly
+    for (let i = 0; i < this.world.stops.length - 1; i++) {
+      const st = this.world.stops[i];
+      if (st.status === 'upcoming' && distAlongRoad > st.distAlongRoad + 28) {
+        st.status = 'missed';
+        this.comfort = Math.max(0, this.comfort - 8);
+        this.showWarning(`Missed stop: ${st.name} (-8% comfort)`, 3.2);
+      }
+    }
+
+    // 2. Check if bus is stopped inside an upcoming bus stop bay
+    let inBayIdx = -1;
     for (let i = 0; i < this.world.stops.length; i++) {
       const st = this.world.stops[i];
-      if (st.completed) continue;
+      if (st.status !== 'upcoming') continue;
       const dist = Math.hypot(this.busPos.x - st.bayCenter.x, this.busPos.z - st.bayCenter.z);
-      if (dist < 8.2) {
+      if (dist < 8.4) {
         inBayIdx = i;
         break;
       }
@@ -856,7 +998,6 @@ export class BusGameEngine {
       this.activeBoardingStopIdx = inBayIdx;
       this.boardingTimer += dt;
 
-      // Visually hide passengers progressively as they board the bus
       const progress = Math.min(1, this.boardingTimer / this.boardingDuration);
       const boardedVis = Math.floor(progress * st.passengerMeshes.length);
       for (let p = 0; p < st.passengerMeshes.length; p++) {
@@ -865,25 +1006,40 @@ export class BusGameEngine {
 
       if (this.boardingTimer >= this.boardingDuration) {
         st.completed = true;
+        st.status = 'completed';
         for (const pm of st.passengerMeshes) pm.visible = false;
 
-        const alighted = Math.min(this.passengersOnboard, st.alightingCount);
-        this.passengersOnboard = Math.max(0, this.passengersOnboard - alighted) + st.waitingCount;
-        this.passengersDelivered += alighted + st.waitingCount;
-        this.comfort = Math.min(100, this.comfort + 5);
-
-        this.activeBoardingStopIdx = -1;
-        this.boardingTimer = 0;
-        this.sound.playBoardingComplete();
-
-        // Check if this is the final summit stop
         const isFinalStop = inBayIdx === this.world.stops.length - 1;
         if (isFinalStop) {
-          this.passengersDelivered += this.passengersOnboard;
+          // Final summit terminal: all remaining onboard passengers disembark & count as delivered
+          const alighted = this.passengersOnboard;
+          this.passengersDelivered += alighted;
           this.passengersOnboard = 0;
+          this.comfort = Math.min(100, this.comfort + 5);
+          this.activeBoardingStopIdx = -1;
+          this.boardingTimer = 0;
+          this.sound.playBoardingComplete();
           this.finishRoute(true);
         } else {
-          this.showWarning(`Departing ${st.name} — Press W to close doors & continue`, 3.0);
+          // Intermediate stop: ONLY alighting passengers count as delivered!
+          // Newly boarded passengers remain onboard until their destination stop.
+          const alighted = Math.min(this.passengersOnboard, st.alightingCount);
+          const remainingAfterAlight = this.passengersOnboard - alighted;
+          const freeSeats = Math.max(0, this.physics.spec.passengerCapacity - remainingAfterAlight);
+          const boarded = Math.min(freeSeats, st.waitingCount);
+
+          this.passengersDelivered += alighted;
+          this.passengersOnboard = remainingAfterAlight + boarded;
+          this.comfort = Math.min(100, this.comfort + 4);
+
+          this.activeBoardingStopIdx = -1;
+          this.boardingTimer = 0;
+          this.sound.playBoardingComplete();
+
+          this.showWarning(
+            `${st.name}: ${boarded} boarded${alighted > 0 ? `, ${alighted} delivered` : ''} — Press W to depart`,
+            3.2,
+          );
         }
       }
     } else if (this.activeBoardingStopIdx >= 0 && (!this.doorsOpen || inBayIdx < 0)) {
@@ -895,28 +1051,45 @@ export class BusGameEngine {
   private finishRoute(victory: boolean, reason?: string): void {
     this.sound.setHorn(false);
     this.heldKeys.clear();
-    const completedStops = this.world ? this.world.stops.filter((s) => s.completed).length : 0;
+    this.touchState = { throttle: false, brake: false, left: false, right: false };
+
+    const completedStops = this.world
+      ? this.world.stops.filter((s) => s.status === 'completed').length
+      : 0;
+    const missedStops = this.world
+      ? this.world.stops.filter((s) => s.status === 'missed').length
+      : 0;
     const totalStops = this.world ? this.world.stops.length : 0;
 
-    const timeBonus = Math.max(0, Math.round((this.currentRoute.timeLimitSec - this.elapsedShiftSec) * 8));
-    const score = Math.round(
-      completedStops * 600 +
-      this.passengersDelivered * 45 +
-      this.comfort * 14 +
-      this.hull * 10 +
-      (victory ? timeBonus : 0),
+    const timeBonus = Math.max(
+      0,
+      Math.round((this.currentRoute.timeLimitSec - this.elapsedShiftSec) * 8),
+    );
+    const missedPenalty = missedStops * 350;
+    const score = Math.max(
+      0,
+      Math.round(
+        completedStops * 600 +
+          this.passengersDelivered * 65 +
+          this.comfort * 14 +
+          this.hull * 10 +
+          (victory ? timeBonus : 0) -
+          missedPenalty,
+      ),
     );
 
     let grade: 'S' | 'A' | 'B' | 'C' = 'C';
-    if (victory && completedStops === totalStops && this.comfort >= 85 && this.hull >= 85) {
+    if (victory && missedStops === 0 && completedStops === totalStops && this.comfort >= 85 && this.hull >= 85) {
       grade = 'S';
-    } else if (victory && this.comfort >= 70 && this.hull >= 70) {
+    } else if (victory && missedStops === 0 && this.comfort >= 70 && this.hull >= 70) {
       grade = 'A';
-    } else if (victory) {
+    } else if (victory && missedStops <= 1) {
       grade = 'B';
     }
 
-    const best = victory ? saveBestScore(this.currentRoute.id, score) : { isNewBest: false, bestScore: readBestScores()[this.currentRoute.id] ?? 0 };
+    const best = victory
+      ? saveBestScore(this.currentRoute.id, score)
+      : { isNewBest: false, bestScore: readBestScores()[this.currentRoute.id] ?? 0 };
 
     const summary: RouteSummary = {
       routeId: this.currentRoute.id,
@@ -927,6 +1100,7 @@ export class BusGameEngine {
       comfort: Math.round(this.comfort),
       hull: Math.round(this.hull),
       completedStops,
+      missedStops,
       totalStops,
       score,
       grade,
@@ -945,19 +1119,30 @@ export class BusGameEngine {
 
     const sinY = Math.sin(this.busYaw);
     const cosY = Math.cos(this.busYaw);
-    // Forward vector is (-sinY, -cosY), Right vector is (cosY, -sinY)
     const fwdX = -sinY;
     const fwdZ = -cosY;
     const rgtX = cosY;
     const rgtZ = -sinY;
 
-    // Sample terrain height at 4 wheel contact patches
+    // 4-wheel terrain contact sampling
     const halfLen = 2.75;
     const halfWid = 1.1;
-    const hFL = this.world.terrainHeightAt(this.busPos.x + fwdX * halfLen - rgtX * halfWid, this.busPos.z + fwdZ * halfLen - rgtZ * halfWid);
-    const hFR = this.world.terrainHeightAt(this.busPos.x + fwdX * halfLen + rgtX * halfWid, this.busPos.z + fwdZ * halfLen + rgtZ * halfWid);
-    const hRL = this.world.terrainHeightAt(this.busPos.x - fwdX * halfLen - rgtX * halfWid, this.busPos.z - fwdZ * halfLen - rgtZ * halfWid);
-    const hRR = this.world.terrainHeightAt(this.busPos.x - fwdX * halfLen + rgtX * halfWid, this.busPos.z - fwdZ * halfLen + rgtZ * halfWid);
+    const hFL = this.world.terrainHeightAt(
+      this.busPos.x + fwdX * halfLen - rgtX * halfWid,
+      this.busPos.z + fwdZ * halfLen - rgtZ * halfWid,
+    );
+    const hFR = this.world.terrainHeightAt(
+      this.busPos.x + fwdX * halfLen + rgtX * halfWid,
+      this.busPos.z + fwdZ * halfLen + rgtZ * halfWid,
+    );
+    const hRL = this.world.terrainHeightAt(
+      this.busPos.x - fwdX * halfLen - rgtX * halfWid,
+      this.busPos.z - fwdZ * halfLen - rgtZ * halfWid,
+    );
+    const hRR = this.world.terrainHeightAt(
+      this.busPos.x - fwdX * halfLen + rgtX * halfWid,
+      this.busPos.z - fwdZ * halfLen + rgtZ * halfWid,
+    );
 
     const avgY = (hFL + hFR + hRL + hRR) * 0.25;
     const frontAvg = (hFL + hFR) * 0.5;
@@ -977,57 +1162,51 @@ export class BusGameEngine {
     _euler.set(this.terrainPitch, this.busYaw, this.terrainRoll, 'YXZ');
     this.bus.root.quaternion.setFromEuler(_euler);
 
-    // Apply spring suspension tilt to upper bodyGroup
-    this.bus.bodyGroup.rotation.x = this.suspPitch;
-    this.bus.bodyGroup.rotation.z = this.suspRoll;
+    // Apply spring-damper suspension tilt & heave to upper bodyGroup
+    this.bus.bodyGroup.position.y = this.physics.suspHeave;
+    this.bus.bodyGroup.rotation.x = this.physics.suspPitch;
+    this.bus.bodyGroup.rotation.z = this.physics.suspRoll;
 
     // Steer front wheels & spin all 4 wheels + cockpit steering wheel
-    this.bus.frontLeftPivot.rotation.y = this.steerAngle;
-    this.bus.frontRightPivot.rotation.y = this.steerAngle;
-    this.bus.steeringWheel.rotation.z = this.steerAngle * 3.4;
+    this.bus.frontLeftPivot.rotation.y = this.physics.steerAngleRad;
+    this.bus.frontRightPivot.rotation.y = this.physics.steerAngleRad;
+    this.bus.steeringWheel.rotation.z = this.physics.steerAngleRad * 3.4;
 
     for (let i = 0; i < this.bus.wheelMeshes.length; i++) {
-      this.bus.wheelMeshes[i].rotation.x = -this.wheelSpin;
+      this.bus.wheelMeshes[i].rotation.x = -this.physics.wheelSpinRad;
     }
+
+    // Ensure world matrices are fresh before cockpit/hood camera queries
+    this.bus.root.updateMatrixWorld(true);
   }
 
   private updateCamera(dt: number, speedKmh: number): void {
-    // Decay camera shake
     this.cameraShake = THREE.MathUtils.damp(this.cameraShake, 0, 7.5, dt);
     const shakeX = (Math.random() - 0.5) * this.cameraShake;
     const shakeY = (Math.random() - 0.5) * this.cameraShake * 0.7;
 
-    if (this.cameraMode === 'cockpit') {
-      this.bus.cockpitAnchor.getWorldPosition(_camTargetPos);
-      const sinY = Math.sin(this.busYaw);
-      const cosY = Math.cos(this.busYaw);
-      _camTargetLook.set(
-        _camTargetPos.x - sinY * 26,
-        _camTargetPos.y + Math.sin(this.terrainPitch) * 24 - 1.1,
-        _camTargetPos.z - cosY * 26,
-      );
-      this.camera.position.set(_camTargetPos.x + shakeX * 0.25, _camTargetPos.y + shakeY * 0.25, _camTargetPos.z);
-      this.camera.lookAt(_camTargetLook);
-      const targetFov = 64;
-      if (Math.abs(this.camera.fov - targetFov) > 0.05) {
-        this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 6, dt);
-        this.camera.updateProjectionMatrix();
-      }
-      return;
-    }
+    if (this.cameraMode === 'cockpit' || this.cameraMode === 'hood') {
+      const anchor = this.cameraMode === 'cockpit' ? this.bus.cockpitAnchor : this.bus.hoodAnchor;
+      anchor.getWorldPosition(_camTargetPos);
+      this.bus.bodyGroup.getWorldQuaternion(_bodyWorldQuat);
 
-    if (this.cameraMode === 'hood') {
-      this.bus.hoodAnchor.getWorldPosition(_camTargetPos);
-      const sinY = Math.sin(this.busYaw);
-      const cosY = Math.cos(this.busYaw);
-      _camTargetLook.set(
-        _camTargetPos.x - sinY * 32,
-        _camTargetPos.y + Math.sin(this.terrainPitch) * 28 - 1.2,
-        _camTargetPos.z - cosY * 32,
+      // Compute true body-aligned forward (-Z local) and damped horizon-blended up vector
+      // so cockpit/hood views naturally follow pitch, roll, and suspension tilt!
+      _camForward.set(0, -0.035, -1).applyQuaternion(_bodyWorldQuat).normalize();
+      _camUp.set(0, 1, 0).applyQuaternion(_bodyWorldQuat);
+      // Blend 45% with world up for comfortable driver head stabilization on banked curves
+      _camUp.lerp(_v1.set(0, 1, 0), 0.45).normalize();
+
+      this.camera.up.copy(_camUp);
+      this.camera.position.set(
+        _camTargetPos.x + shakeX * 0.22,
+        _camTargetPos.y + shakeY * 0.22,
+        _camTargetPos.z,
       );
-      this.camera.position.set(_camTargetPos.x + shakeX * 0.25, _camTargetPos.y + shakeY * 0.25, _camTargetPos.z);
+      _camTargetLook.copy(this.camera.position).addScaledVector(_camForward, 30);
       this.camera.lookAt(_camTargetLook);
-      const targetFov = 60 + Math.min(6, speedKmh * 0.08);
+
+      const targetFov = this.cameraMode === 'cockpit' ? 65 : 60 + Math.min(7, speedKmh * 0.08);
       if (Math.abs(this.camera.fov - targetFov) > 0.05) {
         this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 6, dt);
         this.camera.updateProjectionMatrix();
@@ -1036,9 +1215,10 @@ export class BusGameEngine {
     }
 
     // Default smooth third-person chase camera with hill crest look-ahead
+    this.camera.up.set(0, 1, 0);
     const sinY = Math.sin(this.busYaw);
     const cosY = Math.cos(this.busYaw);
-    const backDist = 13.6 + Math.min(2.2, speedKmh * 0.03);
+    const backDist = 13.6 + Math.min(2.6, speedKmh * 0.032);
     const camHeight = 5.4 - Math.sin(this.terrainPitch) * 3.8;
 
     _camTargetPos.set(
@@ -1047,7 +1227,6 @@ export class BusGameEngine {
       this.busPos.z + cosY * backDist,
     );
 
-    // Keep chase camera cleanly above hills behind the bus
     if (this.world) {
       const groundUnderCam = this.world.terrainHeightAt(_camTargetPos.x, _camTargetPos.z);
       if (_camTargetPos.y < groundUnderCam + 2.4) {
@@ -1072,7 +1251,7 @@ export class BusGameEngine {
     this.camera.position.set(this.camPos.x + shakeX, this.camPos.y + shakeY, this.camPos.z);
     this.camera.lookAt(this.camLook);
 
-    const targetFov = 54 + Math.min(9, speedKmh * 0.12);
+    const targetFov = 54 + Math.min(11, speedKmh * 0.13);
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 5, dt);
       this.camera.updateProjectionMatrix();
@@ -1138,23 +1317,24 @@ export class BusGameEngine {
   private emitTelemetry(): void {
     if (!this.world) return;
     const q = this.world.queryRoad(this.busPos.x, this.busPos.z, this.roadQuery);
-    const speedKmh = Math.round(Math.abs(this.busSpeed) * 3.6);
+    const speedKmh = Math.round(Math.abs(this.physics.speedMs) * 3.6);
 
-    // Find next uncompleted stop
-    let nextStop = this.world.stops.find((s) => !s.completed);
-    if (!nextStop) nextStop = this.world.stops[this.world.stops.length - 1];
+    // Next stop strictly selects the first upcoming stop ahead (never points back at missed stops)
+    const nextStop =
+      this.world.stops.find((s) => s.status === 'upcoming') ??
+      this.world.stops[this.world.stops.length - 1];
 
     const distToNext = nextStop
-      ? Math.max(0, Math.round(Math.hypot(this.busPos.x - nextStop.bayCenter.x, this.busPos.z - nextStop.bayCenter.z)))
+      ? Math.max(0, Math.round(nextStop.distAlongRoad - q.distAlongRoad))
       : 0;
 
     let inStopBay = false;
     let boardingMessage = '';
     for (let i = 0; i < this.world.stops.length; i++) {
       const st = this.world.stops[i];
-      if (st.completed) continue;
+      if (st.status !== 'upcoming') continue;
       const d = Math.hypot(this.busPos.x - st.bayCenter.x, this.busPos.z - st.bayCenter.z);
-      if (d < 8.2) {
+      if (d < 8.4) {
         inStopBay = true;
         if (this.activeBoardingStopIdx === i) {
           boardingMessage = `Boarding passengers at ${st.name}`;
@@ -1167,32 +1347,49 @@ export class BusGameEngine {
       }
     }
 
-    const completedStops = this.world.stops.filter((s) => s.completed).length;
+    const completedStops = this.world.stops.filter((s) => s.status === 'completed').length;
+    const missedStops = this.world.stops.filter((s) => s.status === 'missed').length;
 
     const telemetry: HudTelemetry = {
       speedKmh,
-      rpmRatio: this.engineRpm,
-      gear: this.currentGear,
+      rpmRatio: this.physics.getRpmRatio(),
+      engineRpm: Math.round(this.physics.engineRpm),
+      gear: this.physics.getGearLabel(),
+      driveMode: this.physics.driveMode,
+      transmissionMode: this.physics.transmissionMode,
+      retarderLevel: this.physics.retarderLevel,
+      brakeTempC: Math.round(this.physics.brakeTempC),
+      brakeFade: this.physics.brakeFade,
+      engineTempC: Math.round(this.physics.engineTempC),
+      fuelPercent: Math.round(this.physics.getFuelPercent()),
+      massKg: Math.round(this.physics.totalMassKg),
       gradePercent: Math.round(Math.tan(this.terrainPitch) * 100),
       pitchDeg: Math.round(THREE.MathUtils.radToDeg(this.terrainPitch)),
       rollDeg: Math.round(THREE.MathUtils.radToDeg(this.terrainRoll)),
-      elevationM: Math.round(this.busPos.y * 4.2 + 420), // Alpine altitude in meters ASL
+      elevationM: Math.round(this.busPos.y * 4.2 + 420),
       routeProgress: q.t,
       elapsedSec: this.elapsedShiftSec,
       timeLimitSec: this.currentRoute.timeLimitSec,
       comfort: Math.round(this.comfort),
       hull: Math.round(this.hull),
       passengersOnboard: this.passengersOnboard,
+      passengerCapacity: this.physics.spec.passengerCapacity,
       passengersDelivered: this.passengersDelivered,
       doorsOpen: this.doorsOpen,
       headlightsOn: this.headlightsOn,
-      handbrakeOn: this.heldKeys.has('Space'),
+      handbrakeOn: this.heldKeys.has('Space') || this.physics.parkingBrakeLatched,
+      parkingBrakeLatched: this.physics.parkingBrakeLatched,
       offRoad: this.offRoad,
+      roadSurface: this.currentRoadSurface,
+      speedAdvisoryKmh: this.activeSpeedAdvisoryKmh,
       cameraMode: this.cameraMode,
       nextStopName: nextStop ? nextStop.name : 'Summit',
       nextStopDistanceM: distToNext,
       inStopBay,
-      boardingProgress: this.activeBoardingStopIdx >= 0 ? Math.min(1, this.boardingTimer / this.boardingDuration) : 0,
+      boardingProgress:
+        this.activeBoardingStopIdx >= 0
+          ? Math.min(1, this.boardingTimer / this.boardingDuration)
+          : 0,
       boardingMessage,
       hazardWarning: this.hazardWarning,
       stops: this.world.stops.map((s) => ({
@@ -1200,9 +1397,11 @@ export class BusGameEngine {
         name: s.name,
         t: s.t,
         completed: s.completed,
+        status: s.status,
         waitingCount: s.waitingCount,
       })),
       completedStops,
+      missedStops,
       totalStops: this.world.stops.length,
       routeName: this.currentRoute.name,
     };
@@ -1249,6 +1448,16 @@ export class BusGameEngine {
       this.cycleCamera();
     } else if (e.code === 'KeyL') {
       this.toggleHeadlights();
+    } else if (e.code === 'KeyB') {
+      this.cycleRetarder();
+    } else if (e.code === 'KeyG') {
+      this.toggleTransmissionMode();
+    } else if (e.code === 'KeyF' || e.code === 'BracketRight') {
+      this.shiftGearUp();
+    } else if (e.code === 'KeyQ' || e.code === 'BracketLeft') {
+      this.shiftGearDown();
+    } else if (e.code === 'KeyP') {
+      this.toggleParkingBrake();
     } else if (e.code === 'KeyR') {
       this.recoverToRoad();
     } else if (e.code === 'KeyM') {
@@ -1307,7 +1516,3 @@ export class BusGameEngine {
     }
   }
 }
-
-// Keep unused pre-allocated vector refs cleanly referenced if needed
-void _v2;
-void _v3;

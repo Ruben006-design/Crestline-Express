@@ -292,3 +292,228 @@ export function createSkyDomeTexture(topHex: number, horizonHex: number): THREE.
   tex.needsUpdate = true;
   return tex;
 }
+
+export function createRoadSignTexture(
+  signType:
+    | 'hairpin-right'
+    | 'hairpin-left'
+    | 'sharp-right'
+    | 'sharp-left'
+    | 'speed-25'
+    | 'speed-35'
+    | 'speed-50'
+    | 'steep-down'
+    | 'steep-up'
+    | 'falling-rocks'
+    | 'narrow-road'
+    | 'slippery-road',
+  maxAnisotropy: number,
+): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 256;
+  const ctx = canvas.getContext('2d')!;
+
+  const isSpeed = signType.startsWith('speed-');
+
+  if (isSpeed) {
+    // High-contrast alpine advisory speed plate
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(0, 0, 256, 256);
+    ctx.strokeStyle = '#111827';
+    ctx.lineWidth = 14;
+    ctx.strokeRect(12, 12, 232, 232);
+
+    ctx.fillStyle = '#111827';
+    ctx.font = '800 34px "Barlow Condensed", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('ADVISORY', 128, 56);
+
+    const speedNum = signType.split('-')[1];
+    ctx.font = '800 112px "Barlow Condensed", sans-serif';
+    ctx.fillText(speedNum, 128, 145);
+
+    ctx.font = '700 30px "JetBrains Mono", monospace';
+    ctx.fillText('KM/H', 128, 214);
+  } else {
+    // Bold amber diamond-style warning sign on dark backing frame
+    ctx.fillStyle = '#18181b';
+    ctx.fillRect(0, 0, 256, 256);
+
+    ctx.fillStyle = '#f59e0b';
+    ctx.fillRect(10, 10, 236, 236);
+
+    ctx.strokeStyle = '#111827';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(20, 20, 216, 216);
+
+    ctx.strokeStyle = '#111827';
+    ctx.fillStyle = '#111827';
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+
+    if (signType === 'hairpin-right' || signType === 'hairpin-left') {
+      const flip = signType === 'hairpin-left' ? -1 : 1;
+      ctx.save();
+      ctx.translate(128, 134);
+      ctx.scale(flip, 1);
+      ctx.lineWidth = 22;
+      ctx.beginPath();
+      ctx.moveTo(-42, 62);
+      ctx.lineTo(-42, -26);
+      ctx.arc(0, -26, 42, Math.PI, 0, false);
+      ctx.lineTo(42, 34);
+      ctx.stroke();
+
+      // Arrowhead pointing down-right
+      ctx.beginPath();
+      ctx.moveTo(42, 68);
+      ctx.lineTo(14, 24);
+      ctx.lineTo(70, 24);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else if (signType === 'sharp-right' || signType === 'sharp-left') {
+      const flip = signType === 'sharp-left' ? -1 : 1;
+      ctx.save();
+      ctx.translate(128, 132);
+      ctx.scale(flip, 1);
+      ctx.lineWidth = 24;
+      ctx.beginPath();
+      ctx.moveTo(-36, 66);
+      ctx.lineTo(-36, -12);
+      ctx.quadraticCurveTo(-36, -42, 4, -42);
+      ctx.lineTo(30, -42);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(64, -42);
+      ctx.lineTo(20, -70);
+      ctx.lineTo(20, -14);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    } else if (signType === 'steep-down' || signType === 'steep-up') {
+      ctx.beginPath();
+      if (signType === 'steep-down') {
+        ctx.moveTo(42, 194);
+        ctx.lineTo(214, 194);
+        ctx.lineTo(42, 92);
+      } else {
+        ctx.moveTo(42, 194);
+        ctx.lineTo(214, 194);
+        ctx.lineTo(214, 92);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.font = '800 44px "Barlow Condensed", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(signType === 'steep-down' ? 'STEEP 12%' : 'CLIMB 12%', 128, 70);
+    } else if (signType === 'falling-rocks') {
+      // Cliff side on left
+      ctx.beginPath();
+      ctx.moveTo(38, 204);
+      ctx.lineTo(38, 52);
+      ctx.lineTo(94, 52);
+      ctx.lineTo(112, 128);
+      ctx.lineTo(136, 204);
+      ctx.closePath();
+      ctx.fill();
+
+      // Falling rock chunks
+      const rocks: [number, number, number][] = [
+        [156, 86, 14],
+        [184, 122, 16],
+        [154, 152, 12],
+        [192, 178, 18],
+      ];
+      for (const [rx, ry, rr] of rocks) {
+        ctx.beginPath();
+        ctx.arc(rx, ry, rr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (signType === 'narrow-road') {
+      ctx.lineWidth = 18;
+      // Left lane edge narrowing inward
+      ctx.beginPath();
+      ctx.moveTo(66, 204);
+      ctx.lineTo(66, 134);
+      ctx.lineTo(94, 96);
+      ctx.lineTo(94, 48);
+      ctx.stroke();
+
+      // Right lane edge narrowing inward
+      ctx.beginPath();
+      ctx.moveTo(190, 204);
+      ctx.lineTo(190, 134);
+      ctx.lineTo(162, 96);
+      ctx.lineTo(162, 48);
+      ctx.stroke();
+    } else if (signType === 'slippery-road') {
+      // Coach silhouette at top
+      ctx.fillRect(88, 52, 80, 44);
+      ctx.fillStyle = '#f59e0b';
+      ctx.fillRect(98, 60, 60, 18);
+      ctx.fillStyle = '#111827';
+
+      // Wavy skid lines below
+      ctx.lineWidth = 14;
+      for (const ox of [-26, 26]) {
+        ctx.beginPath();
+        ctx.moveTo(128 + ox, 108);
+        ctx.bezierCurveTo(100 + ox, 136, 156 + ox, 162, 118 + ox, 204);
+        ctx.stroke();
+      }
+    }
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function createEscapeRampTexture(maxAnisotropy: number): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 512;
+  const ctx = canvas.getContext('2d')!;
+
+  // Coarse gravel arrestor bed base
+  ctx.fillStyle = '#8b7e6a';
+  ctx.fillRect(0, 0, 256, 512);
+
+  // Red & white warning checkerboard entry strip
+  const tile = 32;
+  for (let row = 0; row < 4; row++) {
+    for (let col = 0; col < 8; col++) {
+      ctx.fillStyle = (row + col) % 2 === 0 ? '#dc2626' : '#f8fafc';
+      ctx.fillRect(col * tile, row * tile, tile, tile);
+    }
+  }
+
+  // Deep gravel ruts
+  ctx.fillStyle = 'rgba(55, 45, 34, 0.35)';
+  ctx.fillRect(46, 132, 34, 380);
+  ctx.fillRect(176, 132, 34, 380);
+
+  // Bold ESCAPE text
+  ctx.save();
+  ctx.translate(128, 320);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillStyle = '#fef2f2';
+  ctx.font = '800 44px "Barlow Condensed", sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('ESCAPE RAMP', 0, 0);
+  ctx.restore();
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = maxAnisotropy;
+  tex.needsUpdate = true;
+  return tex;
+}

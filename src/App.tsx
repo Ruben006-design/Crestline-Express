@@ -94,6 +94,26 @@ export default function App() {
     engineRef.current?.triggerHorn(active);
   }, []);
 
+  const handleCycleRetarder = useCallback(() => {
+    engineRef.current?.cycleRetarder();
+  }, []);
+
+  const handleToggleTransmission = useCallback(() => {
+    engineRef.current?.toggleTransmissionMode();
+  }, []);
+
+  const handleShiftUp = useCallback(() => {
+    engineRef.current?.shiftGearUp();
+  }, []);
+
+  const handleShiftDown = useCallback(() => {
+    engineRef.current?.shiftGearDown();
+  }, []);
+
+  const handleToggleParkingBrake = useCallback(() => {
+    engineRef.current?.toggleParkingBrake();
+  }, []);
+
   const handleTouchControl = useCallback((key: keyof TouchControlState, active: boolean) => {
     engineRef.current?.setTouchControl(key, active);
   }, []);
@@ -128,6 +148,11 @@ export default function App() {
           onToggleMute={handleToggleMute}
           onRecover={handleRecover}
           onHorn={handleHorn}
+          onCycleRetarder={handleCycleRetarder}
+          onToggleTransmission={handleToggleTransmission}
+          onShiftUp={handleShiftUp}
+          onShiftDown={handleShiftDown}
+          onToggleParkingBrake={handleToggleParkingBrake}
           onTouchControl={handleTouchControl}
         />
       )}
